@@ -637,3 +637,9 @@ Still to generate once results are in:
 - Submitted 360 jobs (`8316578`–`8316937`): 10-fold subject and query protocols × reading, continuous typing and imagining × Transformer and selected foundation model × three seeds. Selected FMs remain EEGPT-full for reading/imagining and REVE-full for typing. The test candidate pool is built from all three held-out sources.
 - The 14-test `test_next_stages.py` suite passes. At submission check, all 360 jobs were accepted and pending in Slurm.
 - The broad batch was canceled before it ran. Per the narrowed reading-only request, submitted 120 jobs (`8316944`–`8317063`): subject and unseen-query protocols × Transformer and EEGPT-full × 10 folds × three seeds. Every partition includes task, Alice and Nieuwland data, and noise is evaluated at all six masking levels.
+
+## 2026-12-07: Standard-Split Mixed-Source Transformer Runs
+
+- Submitted three Transformer jobs, seed 42: imagining `8336026`, reading `8336027`, and continuous typing `8336028`. Each trains with task, Alice and all-labs Nieuwland data using source balancing, and evaluates the combined test index and each source separately.
+- The `pair` split is per-source and disjoint, approximately 80% train, 10% validation and 10% test, with split seed 42. It does not hold out entire participants or queries. The earlier `original_fixed` split was not used because its validation set includes its test set.
+- The best task-validation checkpoint is tested at 0/25/50/75/90/100% masking with a Gaussian-noise baseline at each level. Jobs request 80 GB GPU nodes, 256 GB host memory and up to two days. Scripts, submission IDs and matrix are in `Audio_BPR/prepared_experiments_20261207_transformer_main/`.

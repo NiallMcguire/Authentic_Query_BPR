@@ -30,6 +30,7 @@ BATCHES = {
     "prepared_experiments_20261125_reading_generalization": "mixed_reading_20261125",
     "prepared_experiments_20261127_transformer_mixed": "mixed_transformer_20261127",
     "prepared_experiments_20261203_transformer_typing_oom_retries": "mixed_transformer_20261127",
+    "prepared_experiments_20261207_transformer_main": "mixed_transformer_20261207",
 }
 
 
@@ -55,7 +56,8 @@ def find_runs() -> tuple[list[dict], list[dict]]:
     for batch, cohort in BATCHES.items():
         directory = BPR / batch
         logs = defaultdict(list)
-        for path in (directory / "logs").glob("gen_*transformer*.out"):
+        pattern = "main_transformer*.out" if cohort == "mixed_transformer_20261207" else "gen_*transformer*.out"
+        for path in (directory / "logs").glob(pattern):
             match = re.fullmatch(r"(.+)-(\d+)\.out", path.name)
             if not match:
                 raise ValueError(f"Unexpected log filename: {path}")
@@ -66,17 +68,30 @@ def find_runs() -> tuple[list[dict], list[dict]]:
             if config.get("eeg_arch") != "transformer":
                 continue
             name = config_path.parent.name
-            match = re.fullmatch(
-                r"gen_(query|subject)_10fold_transformer_"
-                r"(reading|typing_continuous|imagining)_fold(\d+)_seed(\d+)",
-                name,
-            )
-            if not match:
-                raise ValueError(f"Unrecognised Transformer experiment: {name}")
+            if cohort == "mixed_transformer_20261207":
+                match = re.fullmatch(
+                    r"main_transformer_(reading|typing_continuous|imagining)_audio_visual_seed(\d+)",
+                    name,
+                )
+                if not match or config.get("split_strategy") != "pair":
+                    raise ValueError(f"Unrecognised standard-split Transformer experiment: {name}")
+                split, modality, fold, seed = "pair", match.group(1), None, int(match.group(2))
+                if config.get("seed") != seed:
+                    raise ValueError(f"Seed does not match experiment name: {name}")
+            else:
+                match = re.fullmatch(
+                    r"gen_(query|subject)_10fold_transformer_"
+                    r"(reading|typing_continuous|imagining)_fold(\d+)_seed(\d+)",
+                    name,
+                )
+                if not match:
+                    raise ValueError(f"Unrecognised Transformer experiment: {name}")
+                split, modality, fold, seed = (
+                    match.group(1), match.group(2), int(match.group(3)), int(match.group(4))
+                )
             candidates.append({
                 "cohort": cohort, "batch": batch, "name": name,
-                "split": match.group(1), "modality": match.group(2),
-                "fold": int(match.group(3)), "seed": int(match.group(4)),
+                "split": split, "modality": modality, "fold": fold, "seed": seed,
                 "jobs": logs.get(name, []), "directory": config_path.parent,
             })
     states = job_states(job_ids)
@@ -134,6 +149,8 @@ def read_observations(runs: list[dict]) -> list[dict]:
                     row[f"noise_{metric}"] = metric_value(data, level, metric, noise=True)
                     if row[metric] is None:
                         raise ValueError(f"Missing {metric} at {level}%: {path}")
+                    if run["split"] == "pair" and row[f"noise_{metric}"] is None:
+                        raise ValueError(f"Missing noise {metric} at {level}%: {path}")
                 row["raw_hit_at_10"] = row["hit_at_10"]
                 row["raw_noise_hit_at_10"] = row["noise_hit_at_10"]
                 if docs < 10:
@@ -172,14 +189,16 @@ def render_figure(rows: list[dict], title: str, destination: Path) -> None:
     fig, axes = plt.subplots(1, 3, figsize=(11.8, 3.9), sharex=True)
     positions = np.arange(len(LEVELS))
     document_axes = []
+    document_label = "Document pool" if rows[0]["split"] == "pair" else "Mean document pool"
+    document_axis_label = "Unique documents" if rows[0]["split"] == "pair" else "Mean unique documents"
     for ax, (metric, label) in zip(axes, METRICS):
         document_axis = ax.twinx()
         document_axes.append(document_axis)
         document_axis.bar(
             positions, [aggregate(rows, "documents", level)[0] for level in LEVELS],
-            width=0.66, color="#d5d5d5", label="Mean document pool", zorder=0,
+            width=0.66, color="#d5d5d5", label=document_label, zorder=0,
         )
-        document_axis.set_ylabel("Mean unique documents")
+        document_axis.set_ylabel(document_axis_label)
         document_axis.grid(False)
         ax.set_zorder(document_axis.get_zorder() + 1)
         ax.patch.set_visible(False)
@@ -200,8 +219,11 @@ def render_figure(rows: list[dict], title: str, destination: Path) -> None:
     fig.legend(handles + bars, labels + bar_labels, loc="upper center", ncol=3, frameon=False,
                bbox_to_anchor=(0.5, 0.94))
     fig.suptitle(title, fontsize=11, y=1.02)
-    fig.text(0.5, 0.01, "Missing Hit@10: one or more candidate pools have fewer than 10 documents.",
-             ha="center", fontsize=8)
+    if rows[0]["split"] != "pair" or any(
+        row["hit_at_10"] is None or row["noise_hit_at_10"] is None for row in rows
+    ):
+        fig.text(0.5, 0.01, "Missing Hit@10: one or more candidate pools have fewer than 10 documents.",
+                 ha="center", fontsize=8)
     fig.tight_layout(rect=(0, 0.05, 1, 0.88))
     fig.savefig(destination.with_suffix(".pdf"), bbox_inches="tight")
     fig.savefig(destination.with_suffix(".png"), dpi=180, bbox_inches="tight")
@@ -211,8 +233,13 @@ def render_figure(rows: list[dict], title: str, destination: Path) -> None:
 def render_table(rows: list[dict], title: str) -> str:
     folds = len({row["fold"] for row in rows})
     seeds = sorted({row["seed"] for row in rows})
-    caption = (f"{title}. Means over {folds} completed folds; seeds {', '.join(map(str, seeds))} "
-               "are averaged within each fold. Docs is the mean unique-document count. "
+    if rows[0]["split"] == "pair" and len(seeds) != 1:
+        raise ValueError("Standard pair-split tables require exactly one seed")
+    aggregation = (f"Single pair-level split; seed {seeds[0]}. Docs is the unique-document count. "
+                   if rows[0]["split"] == "pair" else
+                   f"Means over {folds} completed folds; seeds {', '.join(map(str, seeds))} "
+                   "are averaged within each fold. Docs is the mean unique-document count. ")
+    caption = (f"{title}. {aggregation}"
                "A dash denotes an unavailable noise result or an invalid Hit@10 from a pool "
                "with fewer than ten documents.")
     lines = [
@@ -257,21 +284,24 @@ def main() -> None:
     grouped = defaultdict(list)
     for row in observations:
         grouped[(row["cohort"], row["split"], row["modality"], row["source"])].append(row)
-    tables = {"query": [], "subject": []}
+    tables = {"pair": [], "query": [], "subject": []}
     index = []
     for (cohort, split, modality, source), rows in sorted(grouped.items()):
         folds = len({row["fold"] for row in rows})
         seeds = sorted({row["seed"] for row in rows})
-        title = (f"{cohort.replace('_', ' ')} | {split}-held-out | "
-                 f"{modality.replace('_', ' ')} | All sources "
-                 f"({folds}/10 folds; seeds {','.join(map(str, seeds))})")
+        split_label = "standard pair split" if split == "pair" else f"{split}-held-out"
+        count_label = (f"seed {seeds[0]}" if split == "pair" else
+                       f"{folds}/10 folds; seeds {','.join(map(str, seeds))}")
+        title = (f"{cohort.replace('_', ' ')} | {split_label} | "
+                 f"{modality.replace('_', ' ')} | All sources ({count_label})")
         slug = f"{cohort}__{split}__{modality}__{source}"
         render_figure(rows, title, figures / slug)
         tables[split].append(render_table(rows, title))
         index.append(f"- {title}: [PDF](figures/{slug}.pdf) | [PNG](figures/{slug}.png)")
     for split, content in tables.items():
         chunks = ["\n".join(content[i:i + 4]) for i in range(0, len(content), 4)]
-        (OUTPUT / f"{split}_held_out_tables.tex").write_text(
+        filename = "main_tables.tex" if split == "pair" else f"{split}_held_out_tables.tex"
+        (OUTPUT / filename).write_text(
             "\n\\clearpage\n".join(chunks), encoding="utf-8")
     notes = [
         "# Mixed-source Transformer BPR results",
@@ -280,13 +310,16 @@ def main() -> None:
         "Generated from mixed-source Transformer runs with a Slurm COMPLETED state and saved",
         "pooled all-source test metrics. Task-only and per-source results are excluded.",
         "Regenerate with `python findings/transformer_bpr_report.py` on the Slurm cluster.",
-        "Only completed Transformer 10-fold experiments were found; no original-split Transformer",
-        "main-result experiment was found, so no main-result figure is invented.",
+        "Main results use a single seed-42 standard pair-level split, not a held-out fold.",
+        "The per-source split is approximately 80/10/10 train/validation/test and is disjoint",
+        "at pair-index level; it does not hold out entire subjects or queries, and repeated",
+        "texts or trials may occur across partitions.",
         "",
-        "Experiments are separated by batch and split. The two independently submitted mixed-source",
-        "batches are not combined. All-source metrics use that run's pooled test-document index.",
-        "Grey bars are mean unique-document counts, averaged over seeds within a fold and then",
-        "over completed folds. Metric and noise lines use the same fold-weighted aggregation.",
+        "Experiments are separated by batch and split; independently submitted batches are not",
+        "combined. All-source metrics use that run's pooled test-document index.",
+        "For held-out results, grey bars are mean unique-document counts, averaged over seeds",
+        "within a fold and then over completed folds; lines use the same aggregation. Main",
+        "results show the document count and metrics for the single run.",
         "Bars show the EEG evaluation's index; noise evaluation rebuilds its index independently,",
         "so dynamic masking can produce a different set and number of documents.",
         "Folds are not independent replicates, and 10/10 denotes folds, not independent seeds.",
@@ -304,6 +337,7 @@ def main() -> None:
         "See [fold-level metrics](fold_metrics.csv) and [excluded runs](excluded_runs.csv).",
         "",
         "## LaTeX tables",
+        "- [Standard pair-split main tables](main_tables.tex)",
         "- [Query-held-out tables](query_held_out_tables.tex)",
         "- [Subject-held-out tables](subject_held_out_tables.tex)",
         "",
